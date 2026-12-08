@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Solísio</title>
+<link rel="icon" href="data:image/svg+xml,@@FAVICON@@">
+<style>
+:root { color-scheme: light; font: 16px system-ui,sans-serif; color: #163737; background: #f3f7f5 }
+* { box-sizing: border-box }
+body { margin: auto; padding: clamp(1rem,4vw,3rem); max-width: 56rem }
+header { display: flex; align-items: center; gap: 1rem; margin-bottom: 1.5rem }
+header svg { width: 4rem; flex: none }
+h1,h2,p { margin: 0 0 .5rem }
+h1 { font-size: 2rem }
+h2 { font-size: 1.25rem }
+main { background: white; border: 1px solid #d3e2dd; border-radius: 1rem; padding: clamp(1rem,3vw,2rem) }
+.controls { display: grid; grid-template-columns: 1fr 2fr; gap: 1rem; margin-bottom: 1rem }
+label { display: grid; gap: .35rem; align-content: start; font-weight: 600; min-width: 0 }
+input,select { min-width: 0; max-width: 100%; min-height: 2.75rem; font: inherit; color: inherit }
+input:not([type=file]),select { border: 1px solid #688985; border-radius: .4rem; padding: .45rem }
+a { color: #11595a }
+footer,details,table,#status { margin-top: 1rem }
+footer { display: flex; flex-wrap: wrap; gap: 1rem }
+summary { cursor: pointer; min-height: 2.75rem }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
+caption { text-align: left; font-size: .875rem; padding-bottom: .5rem }
+th,td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #d3e2dd }
+[hidden] { display: none !important }
+@media(max-width: 36rem) { .controls { grid-template-columns: 1fr } }
+</style>
+<header>@@LOGO@@<div><h1>Solísio</h1><p>Potencial solar e eólico por município</p></div></header>
+<main>
+<div class="controls">
+<label>Buscar UF<input id="ufQuery" type="search" placeholder="Nome ou sigla"></label>
+<label>UF<select id="uf"></select></label>
+<label>Buscar município<input id="cityQuery" type="search" placeholder="Nome ou código"></label>
+<label>Município<select id="city"></select></label>
+<label>Modalidade<select id="mode"><option value="solar">Solar fotovoltaico</option><option value="wind">Eólico</option></select></label>
+<label>Métrica<select id="metric"></select></label>
+</div>
+<label id="importLabel">CSV do atlas<input id="file" type="file" accept=".csv,text/csv"></label>
+<p><a id="atlas" target="_blank" rel="noopener">Obter dados oficiais</a></p>
+<p id="status" role="status"></p>
+<details id="others" hidden><summary>Outros pontos até 15 km</summary><label>Ponto alternativo<select id="points"></select></label></details>
+<section id="result" hidden aria-labelledby="location">
+<h2 id="location"></h2>
+<p id="coordinates"></p>
+<table><caption id="source"></caption><thead><tr><th scope="col">Período</th><th scope="col" id="units"></th></tr></thead><tbody id="values"></tbody></table>
+</section>
+</main>
+<footer><a id="github">Repositório no GitHub</a><a id="galeria">Galeria -2048</a></footer>
+<script type="application/json" id="municipalities">@@MUNICIPIOS@@</script>
+<script>@@APP@@</script>
