@@ -16,9 +16,12 @@ h2 { font-size: 1.25rem }
 main { background: white; border: 1px solid #d3e2dd; border-radius: 1rem; padding: clamp(1rem,3vw,2rem) }
 .controls { display: grid; grid-template-columns: 1fr 2fr; gap: 1rem; margin-bottom: 1rem }
 label { display: grid; gap: .35rem; align-content: start; font-weight: 600; min-width: 0 }
-input,select { min-width: 0; max-width: 100%; min-height: 2.75rem; font: inherit; color: inherit }
+input,select,button { min-width: 0; max-width: 100%; min-height: 2.75rem; font: inherit; color: inherit }
 input:not([type=file]),select { border: 1px solid #688985; border-radius: .4rem; padding: .45rem }
 a { color: #11595a }
+button { color: #11595a; background: white; border: 1px solid #688985; border-radius: .4rem; padding: .45rem .8rem }
+button:disabled { opacity: .55 }
+#official { margin-top: 1rem }
 footer,details,table,#status { margin-top: 1rem }
 footer { display: flex; flex-wrap: wrap; gap: 1rem }
 summary { cursor: pointer; min-height: 2.75rem }
@@ -47,6 +50,10 @@ th,td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #d3e2dd
 <p id="coordinates"></p>
 <table><caption id="source"></caption><thead><tr><th scope="col">Período</th><th scope="col" id="units"></th></tr></thead><tbody id="values"></tbody></table>
 </section>
+<form id="official" method="post" action="https://cresesb.cepel.br/index.php#data"
+      target="_blank" rel="noopener">
+  <button id="officialButton" type="submit" disabled>Abrir consulta no CRESESB</button>
+</form>
 </main>
 <footer><a id="github">Repositório no GitHub</a><a id="galeria">Galeria -2048</a></footer>
 <script type="application/json" id="municipalities">@@MUNICIPIOS@@</script>

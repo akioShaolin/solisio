@@ -4,11 +4,17 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
+from zipfile import ZipFile
 
 parser = argparse.ArgumentParser()
 parser.add_argument("originais", type=Path)
 parser.add_argument("edge", type=Path)
+parser.add_argument("--inclinado", type=Path)
 args = parser.parse_args()
+tilt = ""
+if args.inclinado:
+    with ZipFile(args.inclinado) as atlas:
+        tilt = atlas.read("TILTED_LATITUDE/tilted_latitude_means.csv").decode("utf-8")
 root = Path(__file__).resolve().parent
 horizontal = (args.originais / "GLOBAL_HORIZONTAL/global_horizontal_means.csv").read_text()
 dni = (args.originais / "DIRECT_NORMAL/direct_normal_means.csv").read_text()
@@ -69,6 +75,24 @@ test = r"""
     if ($("result").hidden) throw Error($("status").textContent);
     equal($("values").rows[0].cells[1].textContent, "5,807");
     equal($("values").rows[12].cells[1].textContent, "5,194");
+    const tiltFixture = document.getElementById("tilt-fixture").textContent;
+    if (tiltFixture) {
+      $("metric").value = "tilt";
+      refresh();
+      const tiltFile = new DataTransfer();
+      tiltFile.items.add(new File([tiltFixture], "tilted_latitude_means.csv"));
+      $("file").files = tiltFile.files;
+      $("file").dispatchEvent(new Event("change"));
+      for (let count = 0; count < 100 && $("result").hidden; count++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if ($("result").hidden) throw Error($("status").textContent);
+      equal($("values").rows[0].cells[1].textContent, "5,245");
+      equal($("values").rows[12].cells[1].textContent, "5,423");
+      equal($("source").textContent.includes("20,5005°"), true);
+      $("metric").value = "horizontal";
+      refresh();
+    }
     $("points").value = "1";
     $("points").dispatchEvent(new Event("change"));
     equal($("coordinates").textContent.includes("10163"), true);
@@ -88,6 +112,7 @@ with TemporaryDirectory(prefix="solisio-edge-") as directory:
     html = base / "verificacao.html"
     html.write_text((root / "solisio.html").read_text(encoding="utf-8") +
                     '<script type="text/plain" id="fixture">' + horizontal + '</script>' +
+                    '<script type="text/plain" id="tilt-fixture">' + tilt + '</script>' +
                     test, encoding="utf-8")
     result = subprocess.run([str(args.edge), "--headless", "--disable-gpu",
                              "--no-first-run", "--window-size=390,844",

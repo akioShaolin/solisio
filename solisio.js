@@ -10,6 +10,7 @@ const metrics = {
     ["shape", "Fator k de Weibull", "adimensional"],
     ["power", "Densidade de potência", "W/m²"]]
 };
+const solarFiles = {horizontal: "global_horizontal_means.csv", tilt: "tilted_latitude_means.csv"};
 const months = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC ANNUAL".split(" ");
 const periods = "Jan Fev Mar Abr Mai Jun Jul Ago Set Out Nov Dez Anual".split(" ");
 const normalize = value => value.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
@@ -66,8 +67,8 @@ const nearby = (index, lat, lon) => {
     (a.point.id < b.point.id ? -1 : Number(a.point.id > b.point.id)));
 };
 
-function readSolar(text, kind) {
-  const lines = text.trim().split(/\r?\n/);
+function readSolar(text) {
+  const lines = text.trim().split(/\r\n|\r|\n/).filter(line => line.trim());
   const header = lines.shift().split(";");
   const fields = ["ID", "COUNTRY", "LON", "LAT", ...months];
   if (fields.some(field => !header.includes(field))) {
@@ -101,7 +102,74 @@ function readSolar(text, kind) {
     index.get(cell).push({ id, lat, lon, values });
   }
   if (ids.size !== 72272) throw new Error("Cobertura incompleta. Importe o CSV nacional com 72.272 pontos.");
-  return { index, kind };
+  return { index };
+}
+
+
+const windFile = "dados_gerais_brasil.csv";
+const windColumns = ["FID", "LAT", "LONG", "V_100m", "fator_c", "fator_k"];
+const windMetrics = ["speed", "scale", "shape", "power"];
+
+function datasetKey(kind) {
+  return kind in solarFiles ? kind : "wind";
+}
+
+function importName(kind) {
+  return kind in solarFiles ? solarFiles[kind] : windFile;
+}
+
+async function readWind(file, isCurrent) {
+  if (file.size !== 382243774) {
+    throw new Error("Cobertura incompleta. Importe o CSV nacional do Novo Atlas do CEPEL.");
+  }
+  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+  const index = new Map(), identifiers = new Set();
+  let header, columns, pending = "";
+  function readLine(line) {
+    if (!line.trim()) return;
+    const row = line.trim().split(",");
+    if (!header) {
+      header = row;
+      columns = windColumns.map(name => header.indexOf(name));
+      if (columns.includes(-1)) throw new Error("Cabeçalho incompatível com o CSV do Novo Atlas.");
+      return;
+    }
+    const [id, rawLat, rawLon, ...rawValues] = columns.map(column => row[column]);
+    const lat = Number(rawLat), lon = Number(rawLon);
+    if (row.length !== header.length || !/^\d+$/.test(id) || identifiers.has(id) ||
+        !rawLat || !rawLon || !Number.isFinite(lat) || !Number.isFinite(lon) ||
+        Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      throw new Error("Identificador ou coordenada inválida no CSV do Novo Atlas.");
+    }
+    const values = rawValues.map(raw => {
+      if (!raw || raw === "-9999" || normalize(raw) === "nan") return null;
+      const value = Number(raw);
+      if (value === -9999) return null;
+      if (!Number.isFinite(value) || value < 0) throw new Error("Valor eólico inválido no CSV.");
+      return value;
+    });
+    values.push(null);
+    identifiers.add(id);
+    const cell = Math.floor(lat * 10);
+    if (!index.has(cell)) index.set(cell, []);
+    index.get(cell).push({ id, lat, lon, values });
+  }
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (!isCurrent()) return null;
+      if (done) break;
+      const lines = (pending + value).split("\n");
+      pending = lines.pop();
+      lines.forEach(readLine);
+    }
+    readLine(pending);
+    if (identifiers.size !== 400194) throw new Error("Cobertura incompleta na grade eólica nacional.");
+    return { index };
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
 }
 
 const $ = id => document.getElementById(id);
@@ -166,16 +234,17 @@ function refresh() {
   const seat = seats.get($("city").value);
   const [kind] = activeMetric();
   $("file").value = "";
-  $("importLabel").hidden = kind !== "horizontal";
-  const dataset = selection.datasets.get(kind);
+  $("importLabel").hidden = false;
+  $("officialButton").disabled = !seat;
+  const dataset = selection.datasets.get(datasetKey(kind));
   if (!seat) selection.message = "Selecione a UF e o município.";
   else if (dataset) {
     selection.matches = nearby(dataset.index, seat[3], seat[4]);
     if (!selection.matches.length) selection.message = "Nenhum ponto do atlas até 15 km da sede.";
   } else {
-    selection.message = kind === "horizontal"
-      ? "Importe o CSV nacional de irradiação global horizontal do INPE."
-      : "Dados desta métrica indisponíveis nesta versão.";
+    selection.message = kind in solarFiles
+      ? "Importe " + importName(kind) + ", extraído do ZIP nacional do INPE."
+      : "Importe dados_gerais_Brasil.csv da seção de arquivos CSV do CEPEL.";
   }
   if (selection.matches.length > 1) {
     $("points").replaceChildren(...selection.matches.map(({point, metres}, index) =>
@@ -201,12 +270,25 @@ function showPoint(index) {
   $("coordinates").textContent = "Ponto " + point.id + " · " + coords(point) +
     " · " + fmt(metres / 1000, 3) + " km da sede";
   $("source").textContent = "Atlas Brasileiro de Energia Solar · INPE/LABREN · 2017 · CSV local";
-  $("units").textContent = activeMetric()[2];
-  point.values.forEach((value, period) => {
+  const [kind, , unit] = activeMetric();
+  if (kind === "tilt") {
+    $("source").textContent += " · Inclinação de " + fmt(Math.abs(point.lat), 4) +
+      "° voltada para o equador";
+  }
+  $("units").textContent = unit;
+  const annual = !(kind in solarFiles);
+  const values = annual ? [point.values[windMetrics.indexOf(kind)]] : point.values;
+  if (annual) {
+    $("source").textContent = "Atlas Eólico Brasileiro · CEPEL · Simulações 2013 · 100 m acima do solo · CSV local";
+    if (kind === "power") {
+      $("status").textContent = "A densidade de potência não consta neste CSV oficial.";
+    }
+  }
+  values.forEach((value, period) => {
     const row = $("values").insertRow();
     const label = document.createElement("th");
     label.scope = "row";
-    label.textContent = periods[period];
+    label.textContent = annual ? "Anual (2013)" : periods[period];
     row.append(label);
     row.insertCell().textContent = value === null ? "Indisponível" : fmt(value, 3);
   });
@@ -218,16 +300,42 @@ $("file").addEventListener("change", async () => {
   const revision = ++selection.revision;
   const [kind] = activeMetric();
   try {
-    if (file.name.toLowerCase() !== "global_horizontal_means.csv") {
-      throw new Error("Selecione global_horizontal_means.csv, extraído do ZIP oficial.");
+    if (file.name.toLowerCase() !== importName(kind)) {
+      throw new Error("Selecione o arquivo oficial " + importName(kind) + ".");
     }
     $("status").textContent = "Lendo a grade do atlas…";
-    const csv = await file.text();
-    if (revision !== selection.revision) return;
-    selection.datasets.set(kind, readSolar(csv, kind));
+    const isCurrent = () => revision === selection.revision;
+    const dataset = kind in solarFiles
+      ? readSolar(await file.text())
+      : await readWind(file, isCurrent);
+    if (!isCurrent()) return;
+    selection.datasets.set(datasetKey(kind), dataset);
     refresh();
   } catch (error) {
     if (revision === selection.revision) $("status").textContent = error.message;
+  }
+});
+
+$("official").addEventListener("submit", event => {
+  const seat = seats.get($("city").value);
+  if (!seat) {
+    event.preventDefault();
+    return;
+  }
+  const [, , , lat, lon] = seat;
+  const fields = {
+    latitude_dec: Math.abs(lat), longitude_dec: Math.abs(lon),
+    hemi_lat: lat < 0 ? "0" : "1", formato: "1", lang: "pt",
+    section: $("mode").value === "solar" ? "sundata" : "atlas_eolico",
+    latitude: lat, longitude: lon
+  };
+  $("official").querySelectorAll('input[type="hidden"]').forEach(input => input.remove());
+  for (const [name, value] of Object.entries(fields)) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = value;
+    $("official").append(input);
   }
 });
 
