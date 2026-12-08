@@ -10,8 +10,7 @@ const metrics = {
     ["shape", "Fator k de Weibull", "adimensional"],
     ["power", "Densidade de potência", "W/m²"]]
 };
-const solarFiles = {horizontal: "global_horizontal_means.csv", tilt: "tilted_latitude_means.csv"};
-const months = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC ANNUAL".split(" ");
+const windMetrics = ["speed", "scale", "shape", "power"];
 const periods = "Jan Fev Mar Abr Mai Jun Jul Ago Set Out Nov Dez Anual".split(" ");
 const normalize = value => value.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
 const radians = value => value * Math.PI / 180;
@@ -57,8 +56,14 @@ const nearby = (index, lat, lon) => {
   const candidates = [];
   // Limite conservador para a latitude em todo o WGS84.
   const padding = degrees(15000 / 6335000);
+  // Em uma geodésica de até 15 km, a latitude também fica dentro dessa faixa
+  // ao longo do trajeto. Use o menor raio de paralelo possível na faixa.
+  const maxLatitude = Math.min(90, Math.abs(lat) + padding);
+  const longitudePadding = Math.min(180, padding / Math.cos(radians(maxLatitude)));
   for (let cell = Math.floor((lat - padding) * 10); cell <= Math.floor((lat + padding) * 10); cell++) {
     for (const point of index.get(cell) || []) {
+      const delta = Math.abs(point.lon - lon);
+      if (Math.min(delta, 360 - delta) > longitudePadding) continue;
       const metres = distance(lat, lon, point.lat, point.lon);
       if (metres <= 15000) candidates.push({ point, metres });
     }
@@ -67,113 +72,8 @@ const nearby = (index, lat, lon) => {
     (a.point.id < b.point.id ? -1 : Number(a.point.id > b.point.id)));
 };
 
-function readSolar(text) {
-  const lines = text.trim().split(/\r\n|\r|\n/).filter(line => line.trim());
-  const header = lines.shift().split(";");
-  const fields = ["ID", "COUNTRY", "LON", "LAT", ...months];
-  if (fields.some(field => !header.includes(field))) {
-    throw new Error("Cabeçalho incompatível com o CSV nacional do Atlas Solar.");
-  }
-
-  const index = new Map(), ids = new Set();
-  const get = field => header.indexOf(field);
-  const monthColumns = months.map(get);
-  const idCol = get("ID"), latCol = get("LAT"), lonCol = get("LON");
-  for (const line of lines) {
-    const row = line.split(";");
-    if (row.length !== header.length) throw new Error("Linha inválida no CSV.");
-    const id = row[idCol];
-    const lat = Number(row[latCol]), lon = Number(row[lonCol]);
-    if (!/^\d+$/.test(id) || !row[latCol] || !row[lonCol] ||
-        !Number.isFinite(lat) || lat < -35 || lat > 7 ||
-        !Number.isFinite(lon) || lon < -75 || lon > -28 || ids.has(id)) {
-      throw new Error("Identificador ou coordenada inválida no CSV.");
-    }
-    const values = monthColumns.map(column => {
-      const raw = row[column].trim();
-      if (!raw || normalize(raw) === "nan" || raw === "-9999") return null;
-      const value = Number(raw);
-      if (!Number.isFinite(value) || value < 0) throw new Error("Irradiação inválida no CSV.");
-      return value / 1000;
-    });
-    ids.add(id);
-    const cell = Math.floor(lat * 10);
-    if (!index.has(cell)) index.set(cell, []);
-    index.get(cell).push({ id, lat, lon, values });
-  }
-  if (ids.size !== 72272) throw new Error("Cobertura incompleta. Importe o CSV nacional com 72.272 pontos.");
-  return { index };
-}
-
-
-const windFile = "dados_gerais_brasil.csv";
-const windColumns = ["FID", "LAT", "LONG", "V_100m", "fator_c", "fator_k"];
-const windMetrics = ["speed", "scale", "shape", "power"];
-
-function datasetKey(kind) {
-  return kind in solarFiles ? kind : "wind";
-}
-
-function importName(kind) {
-  return kind in solarFiles ? solarFiles[kind] : windFile;
-}
-
-async function readWind(file, isCurrent) {
-  if (file.size !== 382243774) {
-    throw new Error("Cobertura incompleta. Importe o CSV nacional do Novo Atlas do CEPEL.");
-  }
-  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
-  const index = new Map(), identifiers = new Set();
-  let header, columns, pending = "";
-  function readLine(line) {
-    if (!line.trim()) return;
-    const row = line.trim().split(",");
-    if (!header) {
-      header = row;
-      columns = windColumns.map(name => header.indexOf(name));
-      if (columns.includes(-1)) throw new Error("Cabeçalho incompatível com o CSV do Novo Atlas.");
-      return;
-    }
-    const [id, rawLat, rawLon, ...rawValues] = columns.map(column => row[column]);
-    const lat = Number(rawLat), lon = Number(rawLon);
-    if (row.length !== header.length || !/^\d+$/.test(id) || identifiers.has(id) ||
-        !rawLat || !rawLon || !Number.isFinite(lat) || !Number.isFinite(lon) ||
-        Math.abs(lat) > 90 || Math.abs(lon) > 180) {
-      throw new Error("Identificador ou coordenada inválida no CSV do Novo Atlas.");
-    }
-    const values = rawValues.map(raw => {
-      if (!raw || raw === "-9999" || normalize(raw) === "nan") return null;
-      const value = Number(raw);
-      if (value === -9999) return null;
-      if (!Number.isFinite(value) || value < 0) throw new Error("Valor eólico inválido no CSV.");
-      return value;
-    });
-    values.push(null);
-    identifiers.add(id);
-    const cell = Math.floor(lat * 10);
-    if (!index.has(cell)) index.set(cell, []);
-    index.get(cell).push({ id, lat, lon, values });
-  }
-  try {
-    for (;;) {
-      const {value, done} = await reader.read();
-      if (!isCurrent()) return null;
-      if (done) break;
-      const lines = (pending + value).split("\n");
-      pending = lines.pop();
-      lines.forEach(readLine);
-    }
-    readLine(pending);
-    if (identifiers.size !== 400194) throw new Error("Cobertura incompleta na grade eólica nacional.");
-    return { index };
-  } finally {
-    await reader.cancel();
-    reader.releaseLock();
-  }
-}
-
 const $ = id => document.getElementById(id);
-const selection = { datasets: new Map(), matches: [], revision: 0, message: "" };
+const selection = { matches: [], revision: 0, source: "", live: null, timer: null };
 const municipalities = JSON.parse($("municipalities").textContent);
 const collator = new Intl.Collator("pt-BR");
 const stateNames = {
@@ -191,60 +91,154 @@ const fmt = (value, digits) => value.toLocaleString("pt-BR", {
 const activeMetric = () => metrics[$("mode").value].find(metric => metric[0] === $("metric").value);
 const option = (label, value) => new Option(label, value);
 const coords = ({lat, lon}) => fmt(lat, 4) + "°, " + fmt(lon, 4) + "°";
+const manual = { lat: null, lon: null };
+const coordinateFields = { lat: "latitude", lon: "longitude" };
+
+function checkCoordinate(axis, showRequired = false) {
+  const field = $(coordinateFields[axis]);
+  const format = $("coordFormat").value;
+  let message = "";
+  manual[axis] = null;
+  if (field.value.trim() || showRequired) {
+    try {
+      manual[axis] = parseCoordinate(field.value, axis, format);
+    } catch (error) {
+      message = error.message;
+    }
+  }
+  $(field.id + "Error").textContent = message;
+  field.setAttribute("aria-invalid", String(Boolean(message)));
+  field.setCustomValidity(message);
+}
+
+function updateFormat() {
+  const format = $("coordFormat").value;
+  const cacoal = seats.get("110004");
+  $("latitude").placeholder = formatCoordinate(cacoal[3], "lat", format);
+  $("longitude").placeholder = formatCoordinate(cacoal[4], "lon", format);
+  for (const [axis, id] of Object.entries(coordinateFields)) {
+    if (manual[axis] === null) {
+      checkCoordinate(axis);
+    } else {
+      // Trocar a representação mantém o valor canônico usado na busca.
+      $(id).value = formatCoordinate(manual[axis], axis, format);
+    }
+  }
+  refresh();
+}
+
+function searchCenter() {
+  if ($("searchBy").value === "coordinates") {
+    const {lat, lon} = manual;
+    if (lat === null || lon === null) return null;
+    const latitude = formatCoordinate(lat, "lat", "decimal");
+    const longitude = formatCoordinate(lon, "lon", "decimal");
+    return {lat, lon, name: latitude + "°, " + longitude + "°", reference: "das coordenadas informadas"};
+  }
+  const seat = seats.get($("city").value);
+  if (!seat) return null;
+  const [, uf, name, lat, lon] = seat;
+  return {lat, lon, name: name + " — " + uf, reference: "da sede"};
+}
 
 function fillStates() {
-  const query = normalize($("ufQuery").value.trim());
-  const previous = $("uf").value;
   $("uf").replaceChildren(option("Selecione", ""), ...Object.entries(stateNames)
-    .filter(([uf, name]) => normalize(uf + " " + name).includes(query))
     .sort((a, b) => collator.compare(a[1], b[1]))
     .map(([uf, name]) => option(uf + " · " + name, uf)));
-  if ([...$("uf").options].some(item => item.value === previous)) $("uf").value = previous;
   fillCities();
 }
 
 function fillCities() {
-  const query = normalize($("cityQuery").value.trim());
-  const previous = $("city").value;
   const uf = $("uf").value;
   $("city").replaceChildren(option("Selecione", ""), ...municipalities
-    .filter(([code, state, name]) => state === uf && normalize(name + " " + code).includes(query))
+    .filter(city => city[1] === uf)
     .sort((a, b) => collator.compare(a[2], b[2]))
     .map(([code, , name]) => option(name + " · " + code, code)));
-  if ([...$("city").options].some(item => item.value === previous)) $("city").value = previous;
+  $("city").value = "";
   $("city").disabled = !uf;
-  $("cityQuery").disabled = !uf;
   refresh();
+}
+
+// A digitação no próprio seletor localiza nomes com ou sem acentos.
+function enableTypeahead(select) {
+  let prefix = "", lastKey = 0;
+  select.addEventListener("blur", () => { prefix = ""; });
+  select.addEventListener("keydown", event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.key.length !== 1) return;
+    const now = performance.now();
+    if (now - lastKey > 900) prefix = "";
+    if (event.key === " " && !prefix) return;
+    const key = normalize(event.key);
+    const find = query => [...select.options].find(item => item.value &&
+      item.text.split(" · ").some(field => normalize(field).startsWith(query)));
+    let match = find(prefix + key);
+    prefix += key;
+    if (!match) {
+      prefix = key;
+      match = find(prefix);
+    }
+    lastKey = now;
+    if (!match) return;
+    event.preventDefault();
+    if (select.value !== match.value) {
+      select.value = match.value;
+      select.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+  });
 }
 
 function fillMetrics() {
   const mode = $("mode").value;
   $("metric").replaceChildren(...metrics[mode].map(([id, label]) => option(label, id)));
-  $("atlas").href = mode === "solar" ? solar : wind;
   refresh();
 }
 
-function refresh() {
-  selection.revision++;
-  selection.message = "";
+function stopLive() {
+  clearTimeout(selection.timer);
+  selection.live?.abort();
+  selection.live = null;
+}
+
+function clearResult() {
+  stopLive();
+  resetTableCopy();
+  $("result").hidden = true;
+  $("values").replaceChildren();
+  $("chart").replaceChildren();
+  for (const id of ["location", "coordinates", "source", "chartLabel", "units", "status", "liveStatus"]) {
+    $(id).textContent = "";
+  }
+}
+
+async function refresh() {
+  const revision = ++selection.revision;
   selection.matches = [];
   $("others").hidden = true;
   $("others").open = false;
   $("points").replaceChildren();
-  const seat = seats.get($("city").value);
+  clearResult();
+  const center = searchCenter();
+  if (!center) {
+    $("status").textContent = $("searchBy").value === "coordinates"
+      ? "Informe uma latitude e uma longitude válidas." : "Selecione a UF e o município.";
+    return;
+  }
   const [kind] = activeMetric();
-  $("file").value = "";
-  $("importLabel").hidden = false;
-  $("officialButton").disabled = !seat;
-  const dataset = selection.datasets.get(datasetKey(kind));
-  if (!seat) selection.message = "Selecione a UF e o município.";
-  else if (dataset) {
-    selection.matches = nearby(dataset.index, seat[3], seat[4]);
-    if (!selection.matches.length) selection.message = "Nenhum ponto do atlas até 15 km da sede.";
-  } else {
-    selection.message = kind in solarFiles
-      ? "Importe " + importName(kind) + ", extraído do ZIP nacional do INPE."
-      : "Importe dados_gerais_Brasil.csv da seção de arquivos CSV do CEPEL.";
+  $("status").textContent = "Consultando a base incorporada…";
+  try {
+    const dataset = await loadSnapshot(kind, center.lat);
+    if (revision !== selection.revision) return;
+    selection.source = dataset.source;
+    selection.matches = nearby(dataset.index, center.lat, center.lon);
+  } catch (error) {
+    if (revision === selection.revision) {
+      $("status").textContent = "Cobertura indisponível. Não foi possível ler a base incorporada. " + error.message;
+    }
+    return;
+  }
+  if (!selection.matches.length) {
+    $("status").textContent = "Nenhum ponto do atlas até 15 km " + center.reference + ".";
+    return;
   }
   if (selection.matches.length > 1) {
     $("points").replaceChildren(...selection.matches.map(({point, metres}, index) =>
@@ -255,98 +249,101 @@ function refresh() {
   showPoint(0);
 }
 
+function seriesForPoint(point) {
+  const [kind, metric, unit] = activeMetric();
+  const solar = $("mode").value === "solar";
+  const label = solar ? "Irradiação · " + metric : metric;
+  let source = selection.source;
+  if (kind === "tilt") {
+    source += " · Inclinação de " + fmt(Math.abs(point.lat), 4) + "° voltada para o equador";
+  }
+  const rows = solar
+    ? periods.map((period, i) => ({period, value: point.values[i]}))
+    : [{period: "Anual (2013)", value: point.values[windMetrics.indexOf(kind)]}];
+  return {label, unit, source, rows, solar};
+}
+
 function showPoint(index) {
+  clearResult();
   const match = selection.matches[index];
-  $("result").hidden = !match;
-  $("values").replaceChildren();
-  $("location").textContent = "";
-  $("coordinates").textContent = "";
-  $("source").textContent = "";
-  $("status").textContent = selection.message;
   if (!match) return;
   const {point, metres} = match;
-  const [, uf, name] = seats.get($("city").value);
-  $("location").textContent = name + " — " + uf;
+  const center = searchCenter();
+  const mode = $("mode").value;
+  const [kind] = activeMetric();
+  $("result").hidden = false;
+  $("location").textContent = center.name;
   $("coordinates").textContent = "Ponto " + point.id + " · " + coords(point) +
-    " · " + fmt(metres / 1000, 3) + " km da sede";
-  $("source").textContent = "Atlas Brasileiro de Energia Solar · INPE/LABREN · 2017 · CSV local";
-  const [kind, , unit] = activeMetric();
-  if (kind === "tilt") {
-    $("source").textContent += " · Inclinação de " + fmt(Math.abs(point.lat), 4) +
-      "° voltada para o equador";
-  }
-  $("units").textContent = unit;
-  const annual = !(kind in solarFiles);
-  const values = annual ? [point.values[windMetrics.indexOf(kind)]] : point.values;
-  if (annual) {
-    $("source").textContent = "Atlas Eólico Brasileiro · CEPEL · Simulações 2013 · 100 m acima do solo · CSV local";
-    if (kind === "power") {
-      $("status").textContent = "A densidade de potência não consta neste CSV oficial.";
+    " · " + fmt(metres / 1000, 3) + " km " + center.reference;
+  $("atlas").href = mode === "solar" ? solar : wind;
+  displaySeries(seriesForPoint(point));
+
+  const controller = new AbortController();
+  selection.live = controller;
+  $("liveStatus").textContent = "Verificando a consulta ao vivo do CRESESB…";
+  selection.timer = setTimeout(async () => {
+    try {
+      const response = await fetchAtlasLive({mode, kind, point, signal: controller.signal});
+      if (controller.signal.aborted) return;
+      if (response.series) {
+        $("atlas").href = "https://cresesb.cepel.br/index.php?section=" +
+          (mode === "solar" ? "sundata" : "atlas_eolico");
+        displaySeries(response.series);
+      }
+      $("liveStatus").textContent = response.status;
+    } catch {
+      if (!controller.signal.aborted) {
+        $("liveStatus").textContent = "Consulta ao vivo indisponível. Exibindo a base incorporada.";
+      }
     }
-  }
-  values.forEach((value, period) => {
+  }, 220);
+}
+
+function displaySeries(series) {
+  resetTableCopy();
+  $("values").replaceChildren();
+  $("source").textContent = series.source;
+  $("chartLabel").textContent = series.label;
+  $("units").textContent = (series.solar ? "Irradiação" : series.label) + " (" + series.unit + ")";
+  $("status").textContent = series.rows.every(row => row.value === null)
+    ? "Esta métrica está indisponível para o ponto na fonte selecionada." : "";
+  renderAtlasChart($("chart"), series);
+  series.rows.forEach(({period, value}) => {
     const row = $("values").insertRow();
     const label = document.createElement("th");
     label.scope = "row";
-    label.textContent = annual ? "Anual (2013)" : periods[period];
+    label.textContent = period;
     row.append(label);
-    row.insertCell().textContent = value === null ? "Indisponível" : fmt(value, 3);
+    const cell = row.insertCell();
+    if (value === null) cell.dataset.missing = "true";
+    cell.textContent = value === null ? "Indisponível" : fmt(value, 3);
   });
 }
 
-$("file").addEventListener("change", async () => {
-  const file = $("file").files[0];
-  if (!file) return;
-  const revision = ++selection.revision;
-  const [kind] = activeMetric();
-  try {
-    if (file.name.toLowerCase() !== importName(kind)) {
-      throw new Error("Selecione o arquivo oficial " + importName(kind) + ".");
-    }
-    $("status").textContent = "Lendo a grade do atlas…";
-    const isCurrent = () => revision === selection.revision;
-    const dataset = kind in solarFiles
-      ? readSolar(await file.text())
-      : await readWind(file, isCurrent);
-    if (!isCurrent()) return;
-    selection.datasets.set(datasetKey(kind), dataset);
+$("searchBy").addEventListener("change", () => {
+  const byCoordinates = $("searchBy").value === "coordinates";
+  $("cityFields").hidden = byCoordinates;
+  $("coordFields").hidden = !byCoordinates;
+  $("formatLabel").hidden = !byCoordinates;
+  refresh();
+});
+$("coordFormat").addEventListener("change", updateFormat);
+for (const [axis, id] of Object.entries(coordinateFields)) {
+  $(id).addEventListener("input", () => {
+    checkCoordinate(axis);
     refresh();
-  } catch (error) {
-    if (revision === selection.revision) $("status").textContent = error.message;
-  }
-});
-
-$("official").addEventListener("submit", event => {
-  const seat = seats.get($("city").value);
-  if (!seat) {
-    event.preventDefault();
-    return;
-  }
-  const [, , , lat, lon] = seat;
-  const fields = {
-    latitude_dec: Math.abs(lat), longitude_dec: Math.abs(lon),
-    hemi_lat: lat < 0 ? "0" : "1", formato: "1", lang: "pt",
-    section: $("mode").value === "solar" ? "sundata" : "atlas_eolico",
-    latitude: lat, longitude: lon
-  };
-  $("official").querySelectorAll('input[type="hidden"]').forEach(input => input.remove());
-  for (const [name, value] of Object.entries(fields)) {
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = name;
-    input.value = value;
-    $("official").append(input);
-  }
-});
-
-$("github").href = "https://github.com/akioShaolin/solisio";
-$("galeria").href = "https://www.galeria-2048.com.br/";
-$("ufQuery").addEventListener("input", fillStates);
-$("cityQuery").addEventListener("input", fillCities);
-$("uf").addEventListener("change", () => { $("cityQuery").value = ""; fillCities(); });
+  });
+  $(id).addEventListener("blur", () => {
+    if (manual[axis] === null) checkCoordinate(axis, true);
+  });
+}
+enableTypeahead($("uf"));
+enableTypeahead($("city"));
+$("uf").addEventListener("change", fillCities);
 $("city").addEventListener("change", refresh);
 $("metric").addEventListener("change", refresh);
 $("mode").addEventListener("change", fillMetrics);
 $("points").addEventListener("change", () => showPoint(Number($("points").value)));
+setupTableCopy();
 fillMetrics();
 fillStates();

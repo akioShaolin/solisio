@@ -1,127 +1,213 @@
-"""Verificação local no Edge com a grade histórica, fora do Git."""
+"""Verifica a distribuição pronta em duas sessões limpas do Edge, sem importar uma grade."""
 import argparse
+import csv
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import subprocess
+from tempfile import TemporaryDirectory
+import threading
+import time
+from urllib.request import urlopen
 from zipfile import ZipFile
 
-parser = argparse.ArgumentParser()
-parser.add_argument("originais", type=Path)
-parser.add_argument("edge", type=Path)
-parser.add_argument("--inclinado", type=Path)
-args = parser.parse_args()
-tilt = ""
-if args.inclinado:
-    with ZipFile(args.inclinado) as atlas:
-        tilt = atlas.read("TILTED_LATITUDE/tilted_latitude_means.csv").decode("utf-8")
-root = Path(__file__).resolve().parent
-horizontal = (args.originais / "GLOBAL_HORIZONTAL/global_horizontal_means.csv").read_text()
-dni = (args.originais / "DIRECT_NORMAL/direct_normal_means.csv").read_text()
-assert next(row for row in dni.splitlines() if row.startswith("10341;")).split(";")[5] == "4456"
-test = r"""
-<script>
-(async () => {
-  function equal(actual, expected) {
-    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-      throw Error(JSON.stringify({actual, expected}));
-    }
-  }
-  try {
-    const fixture = document.getElementById("fixture").textContent;
-    const parsed = readSolar(fixture, "horizontal");
-    const seat = seats.get("350550");
-    equal(seat.slice(1), ["SP", "Barretos", -20.55, -48.56]);
-    const matches = nearby(parsed.index, seat[3], seat[4]);
-    equal(matches.map(x => x.point.id), ["10341","10163","10340","10162","10342","10164"]);
-    equal(Math.round(matches[0].metres * 100), 559899);
-    const exhaustive = [...parsed.index.values()].flat().filter(point => {
-      return distance(seat[3],seat[4],point.lat,point.lon) <= 15000;
-    }).map(point => point.id).sort();
-    equal(exhaustive, matches.map(x => x.point.id).sort());
-    equal(nearby(parsed.index, 0, -30), []);
-    const metres = 6378137;
-    const rim = delta => ({lat: 0, lon: degrees((15000 + delta) / metres), id: String(delta)});
-    const rimIndex = new Map([[0, [rim(-0.01), rim(0), rim(0.01)]]]);
-    equal(nearby(rimIndex, 0, 0).map(x => x.point.id), ["-0.01","0"]);
-    const twins = new Map([[0, [{id:"b",lat:0,lon:0},{id:"a",lat:0,lon:0}]]]);
-    equal(nearby(twins, 0, 0).map(x => x.point.id), ["a","b"]);
-    equal(normalize("São João"), "sao joao");
-    equal(municipalities.some(city => city[3] > 0), true);
-    equal(new Set(municipalities.filter(city => city[2] === "Bom Jesus").map(city => city[1])).size > 1, true);
+from websocket import create_connection
 
-    $("uf").value = "SP";
-    fillCities();
-    $("city").value = "350550";
-    const file = new File([fixture], "global_horizontal_means.csv");
-    const data = new DataTransfer();
-    data.items.add(file);
-    $("file").files = data.files;
-    $("file").dispatchEvent(new Event("change"));
-    $("mode").value = "wind";
-    fillMetrics();
-    await new Promise(resolve => setTimeout(resolve, 100));
-    equal(selection.datasets.size, 0);
-    equal($("result").hidden, true);
-    $("mode").value = "solar";
-    fillMetrics();
-    const retry = new DataTransfer();
-    retry.items.add(file);
-    $("file").files = retry.files;
-    $("file").dispatchEvent(new Event("change"));
-    for (let count = 0; count < 100 && $("result").hidden; count++) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    if ($("result").hidden) throw Error($("status").textContent);
-    equal($("values").rows[0].cells[1].textContent, "5,807");
-    equal($("values").rows[12].cells[1].textContent, "5,194");
-    const tiltFixture = document.getElementById("tilt-fixture").textContent;
-    if (tiltFixture) {
-      $("metric").value = "tilt";
-      refresh();
-      const tiltFile = new DataTransfer();
-      tiltFile.items.add(new File([tiltFixture], "tilted_latitude_means.csv"));
-      $("file").files = tiltFile.files;
-      $("file").dispatchEvent(new Event("change"));
-      for (let count = 0; count < 100 && $("result").hidden; count++) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      if ($("result").hidden) throw Error($("status").textContent);
-      equal($("values").rows[0].cells[1].textContent, "5,245");
-      equal($("values").rows[12].cells[1].textContent, "5,423");
-      equal($("source").textContent.includes("20,5005°"), true);
-      $("metric").value = "horizontal";
-      refresh();
-    }
-    $("points").value = "1";
-    $("points").dispatchEvent(new Event("change"));
-    equal($("coordinates").textContent.includes("10163"), true);
-    $("city").value = "";
-    refresh();
-    equal($("values").rows.length, 0);
-    equal($("others").hidden, true);
-    document.body.prepend(Object.assign(document.createElement("output"), {id:"verification", textContent:"OK"}));
-  } catch (error) {
-    document.body.prepend(Object.assign(document.createElement("output"), {id:"verification", textContent:error.stack}));
-  }
-})();
-</script>
-"""
-with TemporaryDirectory(prefix="solisio-edge-") as directory:
-    base = Path(directory)
-    html = base / "verificacao.html"
-    html.write_text((root / "solisio.html").read_text(encoding="utf-8") +
-                    '<script type="text/plain" id="fixture">' + horizontal + '</script>' +
-                    '<script type="text/plain" id="tilt-fixture">' + tilt + '</script>' +
-                    test, encoding="utf-8")
-    result = subprocess.run([str(args.edge), "--headless", "--disable-gpu",
-                             "--no-first-run", "--window-size=390,844",
-                             "--user-data-dir=" + str(base / "perfil"),
-                             "--virtual-time-budget=15000", "--dump-dom", html.as_uri()],
-                            capture_output=True, timeout=60)
-    output = result.stdout.decode("utf-8", errors="replace")
-    start = output.find('<output id="verification">')
-    assert start >= 0, result.stderr.decode(errors="replace")[-1500:]
-    result_text = output[start:output.index("</output>", start)]
-    assert result_text.endswith(">OK"), result_text
-    print("Edge file:// em janela de 390 px: OK")
+ROOT = Path(__file__).resolve().parent
+
+
+def solar_reference(originals):
+    with (originals / "GLOBAL_HORIZONTAL/global_horizontal_means.csv").open() as source:
+        rows = csv.DictReader(source, delimiter=";")
+        points = [[r["ID"], float(r["LAT"]), float(r["LON"])] for r in rows]
+    with (originals / "DIRECT_NORMAL/direct_normal_means.csv").open() as source:
+        dni = next(r for r in csv.DictReader(source, delimiter=";") if r["ID"] == "10341")
+    assert len(points) == 72272 and dni["JAN"] == "4456"
+    return points
+
+
+@contextmanager
+def static_preview(html):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/solisio.html":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/solisio.html"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class Browser:
+    def __init__(self, port):
+        self.port = port
+        target = next(p for p in self.tabs() if p["url"] == "about:blank")
+        self.target_id = target["id"]
+        self.initial_pages = set()
+        self.other_pages = []
+        self.navigations = []
+        self.ws = create_connection(target["webSocketDebuggerUrl"], timeout=150, suppress_origin=True)
+        self.sequence = 0
+
+    def tabs(self):
+        with urlopen(f"http://127.0.0.1:{self.port}/json/list", timeout=3) as reply:
+            return [p for p in json.load(reply) if p["type"] == "page"]
+
+    def call(self, method, params):
+        self.sequence += 1
+        self.ws.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
+        while True:
+            response = json.loads(self.ws.recv())
+            if response.get("id") == self.sequence:
+                if "error" in response:
+                    raise RuntimeError(response["error"])
+                return response["result"]
+            if response.get("method") == "Target.targetCreated":
+                target = response["params"]["targetInfo"]
+                if target["type"] == "page" and target["targetId"] not in self.initial_pages:
+                    self.other_pages.append(target["url"])
+            if response.get("method") == "Page.frameNavigated":
+                frame = response["params"]["frame"]
+                if "parentId" not in frame:
+                    self.navigations.append(frame["url"])
+
+    def evaluate(self, expression):
+        reply = self.call("Runtime.evaluate", {
+            "expression": expression, "awaitPromise": True,
+            "returnByValue": True, "userGesture": True
+        })
+        if "exceptionDetails" in reply:
+            raise AssertionError(reply["result"].get("description", reply["exceptionDetails"]))
+        return reply["result"].get("value")
+
+
+@contextmanager
+def fresh_browser(edge):
+    with TemporaryDirectory(prefix="solisio-verificacao-") as directory:
+        profile = Path(directory) / "perfil"
+        process = subprocess.Popen([str(edge), "--headless", "--disable-gpu", "--no-first-run",
+                                    "--disable-extensions", "--remote-debugging-port=0",
+                                    "--user-data-dir=" + str(profile), "about:blank"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                try:
+                    port = (profile / "DevToolsActivePort").read_text().splitlines()[0]
+                    browser = Browser(port)
+                    break
+                except (OSError, IndexError, StopIteration):
+                    time.sleep(.1)
+            else:
+                raise TimeoutError("O Edge não abriu a sessão de teste.")
+            try:
+                yield browser
+            finally:
+                browser.ws.close()
+        finally:
+            process.terminate()
+            process.wait(timeout=15)
+
+
+def verify_excel(text):
+    """Cola o TSV efetivamente copiado pelo Edge e confere tipos e fórmulas no Excel."""
+    import win32clipboard
+    import win32com.client
+
+    excel = win32com.client.DispatchEx("Excel.Application")
+    workbook = None
+    try:
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.UseSystemSeparators = False
+        excel.DecimalSeparator = ","
+        excel.ThousandsSeparator = "."
+        workbook = excel.Workbooks.Add()
+        sheet = workbook.Worksheets(1)
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
+        finally:
+            win32clipboard.CloseClipboard()
+        sheet.Paste(Destination=sheet.Range("A1"))
+        assert sheet.UsedRange.Rows.Count == 14 and sheet.UsedRange.Columns.Count == 2
+        sheet.Range("D1").Formula = "=B2*2"
+        sheet.Range("D2").Formula = "=COUNT(B2:B14)"
+        excel.Calculate()
+        assert abs(sheet.Range("D1").Value2 - 11.646) < 1e-10
+        assert sheet.Range("D2").Value2 == 13
+        print("Excel: ponto 10163, 14 linhas, 2 colunas, 13 números, B2*2 = 11,646.")
+    finally:
+        if workbook is not None:
+            workbook.Close(SaveChanges=False)
+        excel.Quit()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("originais", type=Path)
+    parser.add_argument("edge", type=Path)
+    parser.add_argument("--html", type=Path, default=ROOT / "solisio.html")
+    parser.add_argument("--inclinado", type=Path, help="Confere também a referência no ZIP oficial.")
+    parser.add_argument("--excel", action="store_true", help="Verifica a colagem em uma pasta temporária.")
+    args = parser.parse_args()
+    points = solar_reference(args.originais)
+    if args.inclinado:
+        with ZipFile(args.inclinado) as atlas:
+            with atlas.open("TILTED_LATITUDE/tilted_latitude_means.csv") as source:
+                rows = csv.DictReader(io.TextIOWrapper(source, encoding="utf-8-sig"), delimiter=";")
+                row = next(r for r in rows if r["ID"] == "10341")
+                assert (row["JAN"], row["ANNUAL"]) == ("5245", "5423")
+    ui = (ROOT / "verify_ui.js").read_text(encoding="utf-8")
+    html = args.html.resolve()
+    with static_preview(html.read_bytes()) as http_url:
+        for width, url in ((1200, html.as_uri()), (390, http_url)):
+            with fresh_browser(args.edge) as browser:
+                browser.call("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                browser.call("Page.navigate", {"url": url})
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if browser.evaluate("document.readyState === 'complete' && typeof refresh === 'function'"):
+                        break
+                    time.sleep(.1)
+                else:
+                    raise TimeoutError("O HTML não inicializou.")
+                browser.call("Page.bringToFront", {})
+                browser.initial_pages = {tab["id"] for tab in browser.tabs()}
+                browser.call("Target.setDiscoverTargets", {"discover": True})
+                browser.call("Page.enable", {})
+                browser.call("Browser.grantPermissions", {"permissions": [
+                    "clipboardReadWrite", "clipboardSanitizedWrite"]})
+                report = browser.evaluate(f"({ui})({json.dumps(points, separators=(',', ':'))})")
+                assert browser.evaluate("location.href") == url
+                tabs = browser.tabs()
+                assert {tab["id"] for tab in tabs} == browser.initial_pages, tabs
+                assert not browser.other_pages, browser.other_pages
+                assert all(page == url for page in browser.navigations), browser.navigations
+                copied = report.pop("copied")
+                print(f"{url.split(':')[0]} / {width} px: sem nova aba, URL preservada, "
+                      f"{json.dumps(report, ensure_ascii=False)}", flush=True)
+                if args.excel and width == 1200:
+                    verify_excel(copied)
+
+
+if __name__ == "__main__":
+    main()
